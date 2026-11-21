@@ -34,6 +34,8 @@ use video_service::VideoSource;
 
 use crate::ipc::Data;
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod android_input;
 pub mod audio_service;
 #[cfg(target_os = "windows")]
 pub mod terminal_helper;

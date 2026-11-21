@@ -550,7 +550,20 @@ impl Connection {
             control_permissions,
             controlled_context,
         } = meta;
-        // Android is not supported yet, so we always set control_permissions to None.
+        #[cfg(target_os = "android")]
+        let android_keyboard_enabled = {
+            use hbb_common::rendezvous_proto::control_permissions::Permission;
+            let server_permission = control_permissions
+                .as_ref()
+                .and_then(|cp| crate::get_control_permission(cp.permissions, Permission::keyboard));
+            move || {
+                super::android_input::keyboard_enabled(
+                    Config::get_bool_option(keys::OPTION_ENABLE_KEYBOARD),
+                    server_permission,
+                )
+            }
+        };
+        // Android handles only the server's keyboard restriction.
         #[cfg(target_os = "android")]
         let control_permissions = None;
         let _raii_id = raii::ConnectionID::new(id);
@@ -605,6 +618,9 @@ impl Connection {
             tx_to_cm,
             authorized: false,
             unauthorized_id: Some(unauthorized),
+            #[cfg(target_os = "android")]
+            keyboard: android_keyboard_enabled(),
+            #[cfg(not(target_os = "android"))]
             keyboard: Self::permission(keys::OPTION_ENABLE_KEYBOARD, &control_permissions),
             clipboard: Self::permission(keys::OPTION_ENABLE_CLIPBOARD, &control_permissions),
             audio: Self::permission(keys::OPTION_ENABLE_AUDIO, &control_permissions),
@@ -823,6 +839,8 @@ impl Connection {
                                 continue;
                             }
                             if &name == "keyboard" {
+                                #[cfg(target_os = "android")]
+                                let enabled = enabled && android_keyboard_enabled();
                                 conn.keyboard = enabled;
                                 conn.send_permission(Permission::Keyboard, enabled).await;
                                 // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
@@ -2399,6 +2417,10 @@ impl Connection {
     }
 
     fn peer_keyboard_enabled(&self) -> bool {
+        #[cfg(target_os = "android")]
+        if !Self::is_permission_enabled_locally(keys::OPTION_ENABLE_KEYBOARD) {
+            return false;
+        }
         self.keyboard && !self.disable_keyboard
     }
 
@@ -2757,6 +2779,13 @@ impl Connection {
 
     #[inline]
     pub fn is_permission_enabled_locally(enable_prefix_option: &str) -> bool {
+        #[cfg(target_os = "android")]
+        if enable_prefix_option == keys::OPTION_ENABLE_KEYBOARD {
+            return super::android_input::keyboard_enabled(
+                Config::get_bool_option(enable_prefix_option),
+                None,
+            );
+        }
         #[cfg(feature = "flutter")]
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {

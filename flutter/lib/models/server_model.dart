@@ -481,7 +481,7 @@ class ServerModel with ChangeNotifier {
         }
         break;
       case "input":
-        if (_inputOk != value) {
+        if (!isAndroid && _inputOk != value) {
           bind.mainSetOption(
               key: kOptionEnableKeyboard,
               value: value ? defaultOptionYes : 'N');

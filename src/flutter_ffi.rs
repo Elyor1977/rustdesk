@@ -1050,10 +1050,16 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
     }
     #[cfg(target_os = "android")]
     if key.eq(keys::OPTION_ENABLE_KEYBOARD) {
+        let requested = config::option2bool(&key, &value);
+        set_option(key, value);
         crate::ui_cm_interface::switch_permission_all(
             "keyboard".to_owned(),
-            config::option2bool(&key, &value),
+            requested
+                && crate::server::Connection::is_permission_enabled_locally(
+                    keys::OPTION_ENABLE_KEYBOARD,
+                ),
         );
+        return Ok(());
     }
     #[cfg(target_os = "android")]
     if key.eq(keys::OPTION_ENABLE_CLIPBOARD) {
@@ -3194,6 +3200,7 @@ pub mod server_side {
         _class: JClass,
         open: jboolean,
     ) {
+        crate::server::android_input::set_service_open(open != 0);
         // Config must not load before startServer sets APP_DIR; MainService syncs again after it.
         if config::APP_DIR.read().unwrap().is_empty() {
             return;
