@@ -388,7 +388,7 @@ pub mod amyuni_idd {
     use hbb_common::{
         bail, lazy_static, log,
         tokio::{
-            sync::{oneshot, RwLock, RwLockWriteGuard},
+            sync::{oneshot, RwLock, RwLockReadGuard, RwLockWriteGuard},
             time::Instant,
         },
         ResultType,
@@ -474,10 +474,18 @@ pub mod amyuni_idd {
     // to-do: Maybe a better way is to add an option asking the user if plug out all virtual displays on disconnect.
     static VIRTUAL_DISPLAY_COUNT: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 
-    fn allow_monitor_change() -> ResultType<hbb_common::tokio::sync::RwLockReadGuard<'static, ()>> {
+    fn allow_monitor_change() -> ResultType<RwLockReadGuard<'static, ()>> {
         PREPARATION_LOCK
             .try_read()
             .map_err(|_| hbb_common::anyhow::anyhow!("A privacy mode monitor is being prepared."))
+    }
+
+    pub(crate) async fn reserve_for_server_exit() -> (RwLockReadGuard<'static, ()>, bool) {
+        // Restoration may unplug a monitor under another read guard. Only preparations are exclusive.
+        match PREPARATION_LOCK.try_read() {
+            Ok(guard) => (guard, false),
+            Err(_) => (PREPARATION_LOCK.read().await, true),
+        }
     }
 
     fn get_deviceinstaller64_work_dir() -> ResultType<Option<Vec<u8>>> {
@@ -1072,6 +1080,33 @@ pub mod amyuni_idd {
                     assert!(RESERVATION.try_write().is_ok());
                 }
             }
+        }
+
+        #[test]
+        fn server_exit_waits_for_buffered_monitor_rollback() {
+            use hbb_common::futures::{executor::block_on, poll};
+
+            block_on(async {
+                let (sender, receiver) = oneshot::channel();
+                let (rollback, worker) = channel();
+                let display = PreparedPrivacyDisplay::new(
+                    PREPARATION_LOCK.try_write().unwrap(),
+                    Some(rollback),
+                );
+                assert!(sender.send(display).is_ok());
+                let mut shutdown = std::pin::pin!(reserve_for_server_exit());
+                assert!(poll!(&mut shutdown).is_pending());
+
+                drop(receiver);
+                let cleanup = worker.try_recv().unwrap();
+                assert!(poll!(&mut shutdown).is_pending());
+                drop(cleanup);
+
+                let (_guard, waited_for_preparation) = shutdown.await;
+                assert!(waited_for_preparation);
+                assert!(allow_monitor_change().is_ok());
+                assert!(PREPARATION_LOCK.try_write().is_err());
+            });
         }
 
         #[test]

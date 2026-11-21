@@ -880,6 +880,13 @@ async fn handle(data: Data, stream: &mut Connection) {
             if EXIT_RECV_CLOSE.load(Ordering::SeqCst) {
                 #[cfg(not(target_os = "android"))]
                 crate::server::input_service::fix_key_down_timeout_at_exit();
+                #[cfg(windows)]
+                let _privacy_reservation = if is_server() {
+                    Some(privacy_mode::restore_before_server_exit().await)
+                } else {
+                    None
+                };
+                #[cfg(not(windows))]
                 if is_server() {
                     let _ = privacy_mode::turn_off_privacy(0, Some(PrivacyModeState::OffByPeer));
                 }

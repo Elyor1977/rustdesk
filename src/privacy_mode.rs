@@ -433,6 +433,34 @@ pub fn turn_off_privacy(conn_id: i32, state: Option<PrivacyModeState>) -> Option
     )
 }
 
+#[cfg(windows)]
+pub(crate) async fn restore_before_server_exit() -> tokio::sync::RwLockReadGuard<'static, ()> {
+    let (reservation, waited_for_preparation) =
+        crate::virtual_display_manager::amyuni_idd::reserve_for_server_exit().await;
+    // The synchronous restoration may start its own IPC runtime to notify the owner.
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        let mut privacy = PRIVACY_MODE.lock().unwrap();
+        if let Some(mode) = privacy.as_mut() {
+            if waited_for_preparation
+                && mode.get_impl_key() == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+                && mode.pre_conn_id() == INVALID_PRIVACY_MODE_CONN_ID
+            {
+                // An abandoned handoff already released its own monitor. Idle recovery would unplug others.
+                return;
+            }
+            hbb_common::allow_err!(mode.turn_off_privacy(
+                INVALID_PRIVACY_MODE_CONN_ID,
+                Some(PrivacyModeState::OffByPeer)
+            ));
+        }
+    })
+    .await
+    {
+        log::error!("Privacy mode restoration during server exit failed: {error}");
+    }
+    reservation
+}
+
 #[inline]
 pub fn check_on_conn_id(conn_id: i32) -> Option<ResultType<bool>> {
     Some(
