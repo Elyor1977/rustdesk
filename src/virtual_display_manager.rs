@@ -385,10 +385,17 @@ pub mod rustdesk_idd {
 pub mod amyuni_idd {
     use super::windows;
     use crate::platform::{reg_display_settings, win_device};
-    use hbb_common::{bail, lazy_static, log, tokio::time::Instant, ResultType};
+    use hbb_common::{
+        bail, lazy_static, log,
+        tokio::{
+            sync::{oneshot, RwLock, RwLockWriteGuard},
+            time::Instant,
+        },
+        ResultType,
+    };
     use std::{
         ptr::null_mut,
-        sync::{atomic, Arc, Mutex},
+        sync::{atomic, mpsc, Arc, Mutex},
         time::Duration,
     };
     use winapi::{
@@ -413,7 +420,44 @@ pub mod amyuni_idd {
     const PRIVACY_DISPLAY_STABLE_FOR: Duration = Duration::from_secs(5);
     const PRIVACY_INITIALIZATION_POLL: Duration = Duration::from_millis(300);
     const PRIVACY_MONITOR_TIMEOUT: Duration = Duration::from_secs(6);
-    const PRIVACY_MONITOR_INDEX: u32 = 0;
+    // Amyuni can only remove an anonymous monitor. Reserve topology changes through handoff.
+    static PREPARATION_LOCK: RwLock<()> = RwLock::const_new(());
+    type DisplayReservation = RwLockWriteGuard<'static, ()>;
+
+    pub struct PreparedPrivacyDisplay {
+        reservation: Option<DisplayReservation>,
+        rollback: Option<mpsc::Sender<DisplayReservation>>,
+    }
+
+    impl PreparedPrivacyDisplay {
+        fn new(
+            reservation: DisplayReservation,
+            rollback: Option<mpsc::Sender<DisplayReservation>>,
+        ) -> Self {
+            Self {
+                reservation: Some(reservation),
+                rollback,
+            }
+        }
+
+        pub fn adopt(mut self) -> bool {
+            self.rollback.take().is_some()
+        }
+    }
+
+    impl Drop for PreparedPrivacyDisplay {
+        fn drop(&mut self) {
+            if let (Some(worker), Some(reservation)) =
+                (self.rollback.take(), self.reservation.take())
+            {
+                // The preparation worker owns driver rollback, including its enumeration wait.
+                if worker.send(reservation).is_err() {
+                    log::error!("Privacy preparation worker exited before monitor cleanup.");
+                }
+            }
+        }
+    }
+
     // Accessed under PREPARATION_LOCK; failed first-install work must survive retries.
     static PRIVACY_INITIALIZATION_PENDING: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
@@ -429,6 +473,12 @@ pub mod amyuni_idd {
     //
     // to-do: Maybe a better way is to add an option asking the user if plug out all virtual displays on disconnect.
     static VIRTUAL_DISPLAY_COUNT: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+
+    fn allow_monitor_change() -> ResultType<hbb_common::tokio::sync::RwLockReadGuard<'static, ()>> {
+        PREPARATION_LOCK
+            .try_read()
+            .map_err(|_| hbb_common::anyhow::anyhow!("A privacy mode monitor is being prepared."))
+    }
 
     fn get_deviceinstaller64_work_dir() -> ResultType<Option<Vec<u8>>> {
         let cur_exe = std::env::current_exe()?;
@@ -562,18 +612,17 @@ pub mod amyuni_idd {
                 std::thread::sleep(Duration::from_millis(30));
             }
         }
-        // No need to consider concurrency here.
-        if add {
-            // If the monitor is plugged in, increase the count.
-            // Though there's already a check of `VIRTUAL_DISPLAY_MAX_COUNT`, it's still better to check here for double ensure.
-            if VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::SeqCst) < VIRTUAL_DISPLAY_MAX_COUNT {
-                VIRTUAL_DISPLAY_COUNT.fetch_add(1, atomic::Ordering::SeqCst);
-            }
-        } else {
-            if VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::SeqCst) > 0 {
-                VIRTUAL_DISPLAY_COUNT.fetch_sub(1, atomic::Ordering::SeqCst);
-            }
-        }
+        let _ = VIRTUAL_DISPLAY_COUNT.fetch_update(
+            atomic::Ordering::SeqCst,
+            atomic::Ordering::SeqCst,
+            |count| {
+                Some(if add {
+                    (count + 1).min(VIRTUAL_DISPLAY_MAX_COUNT)
+                } else {
+                    count.saturating_sub(1)
+                })
+            },
+        );
         Ok(())
     }
 
@@ -638,6 +687,7 @@ pub mod amyuni_idd {
     }
 
     pub fn plug_in_headless() -> ResultType<()> {
+        let _mutation = allow_monitor_change()?;
         let mut tm = LAST_PLUG_IN_HEADLESS_TIME.lock().unwrap();
         if let Some(tm) = &mut *tm {
             if tm.elapsed() < Duration::from_secs(3) {
@@ -657,6 +707,7 @@ pub mod amyuni_idd {
     }
 
     pub fn plug_in_monitor() -> ResultType<()> {
+        let _mutation = allow_monitor_change()?;
         let mut is_async = false;
         if let Err(e) = check_install_driver(&mut is_async) {
             log::error!("Failed to install driver: {}", e);
@@ -777,27 +828,27 @@ pub mod amyuni_idd {
     }
 
     fn lock_privacy_preparation<'a>(
-        lock: &'a Mutex<()>,
+        try_reserve: impl Fn() -> ResultType<Option<RwLockWriteGuard<'a, ()>>>,
         cancelled: impl Fn() -> bool,
-    ) -> ResultType<std::sync::MutexGuard<'a, ()>> {
+    ) -> ResultType<RwLockWriteGuard<'a, ()>> {
         // A cancelled first-install worker still finishes initialization. Let retries
         // wait for it, but release cancelled waiters without waiting for the lock.
         loop {
             if cancelled() {
                 bail!("Privacy mode preparation cancelled.");
             }
-            match lock.try_lock() {
-                Ok(preparation) => return Ok(preparation),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    std::thread::sleep(PRIVACY_INITIALIZATION_POLL);
-                }
-                Err(error) => bail!("Privacy mode preparation is unavailable: {}", error),
+            if let Some(preparation) = try_reserve()? {
+                return Ok(preparation);
             }
+            std::thread::sleep(PRIVACY_INITIALIZATION_POLL);
         }
     }
 
     fn cleanup_prepared_monitor() -> ResultType<()> {
         let monitor_count = get_monitor_count();
+        if monitor_count > 1 {
+            bail!("Another Amyuni monitor appeared; the prepared monitor cannot be individually removed.");
+        }
         if monitor_count == 0 {
             // The driver can create an inactive monitor that enumeration misses.
             // Undo its request directly; normal unplug may reject a physical-only layout.
@@ -822,15 +873,52 @@ pub mod amyuni_idd {
         Ok(())
     }
 
-    pub fn prepare_privacy_monitor(cancelled: impl Fn() -> bool) -> ResultType<Option<u32>> {
-        static PREPARATION_LOCK: Mutex<()> = Mutex::new(());
-        let _preparation = lock_privacy_preparation(&PREPARATION_LOCK, &cancelled)?;
+    pub type PrivacyPreparation = oneshot::Receiver<ResultType<PreparedPrivacyDisplay>>;
+
+    pub fn prepare_privacy_monitor(tx: oneshot::Sender<ResultType<PreparedPrivacyDisplay>>) {
+        let (rollback, cleanup) = mpsc::channel();
+        let result = lock_privacy_preparation(
+            || {
+                crate::privacy_mode::while_virtual_display_inactive(|| {
+                    PREPARATION_LOCK.try_write().ok()
+                })
+            },
+            || tx.is_closed(),
+        )
+        .and_then(|reservation| {
+            let created = prepare_privacy_monitor_locked(|| tx.is_closed())?;
+            Ok(PreparedPrivacyDisplay::new(
+                reservation,
+                created.then_some(rollback),
+            ))
+        });
+        if let Err(Err(error)) = tx.send(result) {
+            hbb_common::throttled_log!(
+                DIAGNOSTIC_LOG_INTERVAL,
+                debug,
+                "Privacy mode preparation ended after cancellation: {}",
+                error
+            );
+        }
+        if let Ok(_reservation) = cleanup.recv() {
+            if let Err(error) = cleanup_prepared_monitor() {
+                hbb_common::throttled_log!(
+                    DIAGNOSTIC_LOG_INTERVAL,
+                    error,
+                    "Privacy mode preparation cleanup failed: {}",
+                    error
+                );
+            }
+        }
+    }
+
+    fn prepare_privacy_monitor_locked(cancelled: impl Fn() -> bool) -> ResultType<bool> {
         if cancelled() {
             bail!("Privacy mode preparation cancelled.");
         }
         if get_monitor_count() > 0 {
             finish_privacy_initialization()?;
-            return Ok(None);
+            return Ok(false);
         }
         if windows::get_device_names(None).is_empty() {
             bail!(crate::privacy_mode::NO_PHYSICAL_DISPLAYS);
@@ -839,8 +927,9 @@ pub mod amyuni_idd {
         if check_install_driver(&mut is_async)? {
             PRIVACY_INITIALIZATION_PENDING.store(true, atomic::Ordering::Relaxed);
         }
-        if get_monitor_count() == VIRTUAL_DISPLAY_MAX_COUNT {
-            bail!("There are already {VIRTUAL_DISPLAY_MAX_COUNT} monitors plugged in.");
+        if get_monitor_count() > 0 {
+            finish_privacy_initialization()?;
+            return Ok(false);
         }
         plug_in_monitor_(true, is_async, Some(PRIVACY_MONITOR_TIMEOUT))?;
         // Complete observation even if cancelled, so a retry can reuse the result.
@@ -868,7 +957,7 @@ pub mod amyuni_idd {
             }
             bail!("No active virtual displays after privacy mode preparation.");
         }
-        Ok(Some(PRIVACY_MONITOR_INDEX))
+        Ok(true)
     }
 
     // `index` the display index to plug out. -1 means plug out all.
@@ -876,6 +965,7 @@ pub mod amyuni_idd {
     // `force_one` is used to forcibly plug out one virtual display managed by other processes
     //             if there're no virtual displays managed by RustDesk.
     pub fn plug_out_monitor(index: i32, force_all: bool, force_one: bool) -> ResultType<()> {
+        let _mutation = allow_monitor_change()?;
         let plug_out_all = index == super::IDD_PLUG_OUT_ALL_INDEX;
         // If `plug_out_all and force_all` is true, forcibly plug out all virtual displays.
         // Though the driver may be controlled by other processes,
@@ -955,19 +1045,50 @@ pub mod amyuni_idd {
         use std::sync::mpsc::{channel, RecvTimeoutError};
 
         #[test]
+        fn privacy_preparation_keeps_ownership_until_adopted() {
+            static RESERVATION: RwLock<()> = RwLock::const_new(());
+            for created in [false, true] {
+                for (drop_before_send, adopt) in [(true, false), (false, false), (false, true)] {
+                    let (tx, rx) = oneshot::channel();
+                    let mut receiver = Some(rx);
+                    if drop_before_send {
+                        receiver.take();
+                    }
+                    let (rollback, cleanup) = std::sync::mpsc::channel();
+                    let display = PreparedPrivacyDisplay::new(
+                        RESERVATION.try_write().unwrap(),
+                        created.then_some(rollback),
+                    );
+                    drop(tx.send(display));
+                    if let Some(mut rx) = receiver {
+                        if adopt {
+                            assert_eq!(rx.try_recv().unwrap().adopt(), created);
+                        }
+                    }
+                    let cleanup_permit = cleanup.recv().ok();
+                    assert_eq!(cleanup_permit.is_some(), created && !adopt);
+                    assert_eq!(RESERVATION.try_write().is_err(), cleanup_permit.is_some());
+                    drop(cleanup_permit);
+                    assert!(RESERVATION.try_write().is_ok());
+                }
+            }
+        }
+
+        #[test]
         fn privacy_preparation_waits_and_can_be_cancelled() {
             const PENDING_CHECK: Duration = Duration::from_millis(100);
             const COMPLETION_TIMEOUT: Duration = Duration::from_secs(2);
             for cancel in [false, true] {
-                let lock = Mutex::new(());
-                let mut held = Some(lock.lock().unwrap());
+                let lock = RwLock::new(());
+                let mut held = Some(lock.try_write().unwrap());
                 let cancelled = atomic::AtomicBool::new(false);
                 let (sender, receiver) = channel();
                 std::thread::scope(|scope| {
                     scope.spawn(|| {
-                        let result = lock_privacy_preparation(&lock, || {
-                            cancelled.load(atomic::Ordering::Relaxed)
-                        })
+                        let result = lock_privacy_preparation(
+                            || Ok(lock.try_write().ok()),
+                            || cancelled.load(atomic::Ordering::Relaxed),
+                        )
                         .map(|_| ());
                         sender.send(result).unwrap();
                     });

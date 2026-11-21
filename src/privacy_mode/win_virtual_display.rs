@@ -146,6 +146,7 @@ pub struct PrivacyModeImpl {
     displays: Vec<Display>,
     virtual_displays: Vec<Display>,
     virtual_displays_added: Vec<u32>,
+    borrowed_prepared_display: bool,
 }
 
 struct TurnOnGuard<'a> {
@@ -185,6 +186,7 @@ impl PrivacyModeImpl {
             displays: Vec::new(),
             virtual_displays: Vec::new(),
             virtual_displays_added: Vec::new(),
+            borrowed_prepared_display: false,
         }
     }
 
@@ -490,6 +492,11 @@ impl PrivacyModeImpl {
         Ok(())
     }
 
+    fn should_restore_on_turn_off(&self, conn_id: i32) -> ResultType<bool> {
+        self.check_off_conn_id(conn_id)?;
+        Ok(self.conn_id != INVALID_PRIVACY_MODE_CONN_ID || conn_id == INVALID_PRIVACY_MODE_CONN_ID)
+    }
+
     fn restore(&mut self) {
         Self::restore_displays(&self.displays);
         Self::restore_displays(&self.virtual_displays);
@@ -499,7 +506,7 @@ impl PrivacyModeImpl {
         let is_virtual_display_added = self.virtual_displays_added.len() > 0;
         if is_virtual_display_added {
             self.restore_plug_out_monitor();
-        } else {
+        } else if !std::mem::take(&mut self.borrowed_prepared_display) {
             // https://github.com/rustdesk/rustdesk/pull/12114#issuecomment-2983054370
             // No virtual displays added, we need to change the display combination to force the display settings to be reloaded.
             // This function changes the user behavior of the virtual displays.
@@ -534,10 +541,20 @@ impl PrivacyModeImpl {
 }
 
 impl PrivacyMode for PrivacyModeImpl {
-    fn add_prepared_virtual_display(&mut self, index: u32) -> ResultType<()> {
-        // Preparation created this monitor before ensure_virtual_display could record it.
-        self.virtual_displays_added.push(index);
-        Ok(())
+    fn turn_on_with_prepared_display(
+        &mut self,
+        conn_id: i32,
+        display: super::PreparedPrivacyDisplay,
+    ) -> ResultType<bool> {
+        let active = self.turn_on_privacy(conn_id)?;
+        if active {
+            if display.adopt() {
+                self.virtual_displays_added.push(0);
+            } else {
+                self.borrowed_prepared_display = true;
+            }
+        }
+        Ok(active)
     }
 
     fn is_async_privacy_mode(&self) -> bool {
@@ -618,7 +635,9 @@ impl PrivacyMode for PrivacyModeImpl {
         conn_id: i32,
         state: Option<PrivacyModeState>,
     ) -> ResultType<()> {
-        self.check_off_conn_id(conn_id)?;
+        if !self.should_restore_on_turn_off(conn_id)? {
+            return Ok(());
+        }
         super::win_input::unhook()?;
         let _tmp_ignore_changed_holder = crate::display_service::temp_ignore_displays_changed();
         self.restore();
@@ -687,6 +706,15 @@ pub fn restore_reg_connectivity(plug_out_monitors: bool, force: bool) {
 mod tests {
     use super::*;
     use hbb_common::tokio::sync::mpsc::{error::TryRecvError, unbounded_channel};
+
+    #[test]
+    fn idle_peer_off_preserves_displays_while_global_restore_is_allowed() {
+        let mode = PrivacyModeImpl::new(PRIVACY_MODE_IMPL);
+        assert!(!mode.should_restore_on_turn_off(7).unwrap());
+        assert!(mode
+            .should_restore_on_turn_off(INVALID_PRIVACY_MODE_CONN_ID)
+            .unwrap());
+    }
 
     #[test]
     fn privacy_mode_checks_active_displays() {
